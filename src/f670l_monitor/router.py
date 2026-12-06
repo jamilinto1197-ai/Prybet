@@ -22,7 +22,7 @@ def _extract_function(source: str, name: str, limit: int = 5000) -> str | None:
         rf"(?:var|let|const)?\s*{re.escape(name)}\s*=\s*function\s*\(",
         rf"{re.escape(name)}\s*:\s*function\s*\(",
     )
-    match = next((m for pattern in patterns if (m := re.search(pattern, source)), None)
+    match = next((m for pattern in patterns if (m := re.search(pattern, source))), None)
     if not match:
         return None
     opening = source.find("{", match.end())
