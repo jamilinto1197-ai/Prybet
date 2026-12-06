@@ -59,62 +59,91 @@ class RouterClient:
             return ProbeResult(False, None, None, False, None, f"Router request failed: {type(exc).__name__}")
 
     async def reconnaissance(self) -> list[str]:
-        """Inspect the root HTML and same-origin JavaScript references using GET only."""
+        """Inspect root HTML and same-origin scripts for endpoint hints using GET only."""
         response = await self._client.get(self.base_url)
         response.raise_for_status()
         html = response.text[:500_000]
         origin = urlparse(self.base_url).netloc
-
-        scripts = re.findall(
+        script_refs = re.findall(
             r'<script\b[^>]*\bsrc\s*=\s*["\']([^"\']+)["\']',
             html,
             re.IGNORECASE,
         )
+        inline_scripts = re.findall(
+            r'<script\b(?![^>]*\bsrc\s*=)[^>]*>(.*?)</script\s*>',
+            html,
+            re.IGNORECASE | re.DOTALL,
+        )
+
         lines = [
             f"HTTP status: {response.status_code}",
             f"HTML characters inspected: {len(html)}",
-            f"Script references found: {len(scripts)}",
-            "",
-            "JavaScript files (same-origin only):",
+            f"External script references: {len(script_refs)}",
+            f"Inline script blocks: {len(inline_scripts)}",
+        ]
+        sources: list[tuple[str, str]] = [
+            (f"inline script {index + 1}", source)
+            for index, source in enumerate(inline_scripts)
         ]
 
-        candidates: set[str] = set()
-        inspected = 0
-        for script_ref in scripts[:12]:
+        for script_ref in script_refs[:16]:
             script_url = urljoin(str(response.url), script_ref)
             if urlparse(script_url).netloc != origin:
                 continue
             try:
                 script_response = await self._client.get(script_url)
                 if script_response.is_success:
-                    source = script_response.text[:500_000]
-                    inspected += 1
-                    lines.append(f"- {urlparse(script_url).path} ({len(source)} characters)")
-                    # Collect path-like references, not parameter values, cookies, or tokens.
-                    for match in re.findall(
-                        r"""["']((?:/|\\./)[A-Za-z0-9_./?=&%-]{1,180})["']""",
-                        source,
-                    ):
-                        value = match.split("?", 1)[0]
-                        if re.search(r"\.(?:gch|asp|cgi|json|xml)$", value, re.I):
-                            candidates.add(value)
-                    for match in re.findall(
-                        r"""(?:url|action|\.get|\.post)\s*[:=(]\s*["']([^"']{1,180})["']""",
-                        source,
-                        re.I,
-                    ):
-                        value = match.split("?", 1)[0]
-                        if value.startswith("/") and re.search(
-                            r"\.(?:gch|asp|cgi|json|xml)$", value, re.I
-                        ):
-                            candidates.add(value)
+                    source = script_response.text[:750_000]
+                    sources.append((urlparse(script_url).path, source))
+                    lines.append(
+                        f"Fetched script: {urlparse(script_url).path} "
+                        f"({len(source)} characters)"
+                    )
+                else:
+                    lines.append(
+                        f"Script unavailable: {urlparse(script_url).path} "
+                        f"(HTTP {script_response.status_code})"
+                    )
             except httpx.HTTPError:
-                lines.append(f"- {urlparse(script_url).path} (fetch failed)")
+                lines.append(f"Script fetch failed: {urlparse(script_url).path}")
 
-        lines.extend(["", f"Same-origin scripts inspected: {inspected}", "", "Candidate data/API paths:"])
-        lines.extend(f"- {path}" for path in sorted(candidates)[:80])
+        candidates: set[str] = set()
+        helper_hints: set[str] = set()
+        endpoint_pattern = re.compile(
+            r"""[A-Za-z0-9_./-]{1,160}\.(?:gch|asp|cgi|php|json|xml)(?:\?[A-Za-z0-9_=&%-]{1,100})?""",
+            re.IGNORECASE,
+        )
+        for source_name, source in sources:
+            for match in endpoint_pattern.findall(source):
+                path = match.split("?", 1)[0]
+                if path.lower().endswith((".gch", ".asp", ".cgi", ".php", ".json", ".xml")):
+                    candidates.add(path)
+
+            # Capture names of request helpers, not their arguments or runtime values.
+            for match in re.findall(
+                r"(?:function\s+([A-Za-z_$][\w$]*)\s*\(|"
+                r"([A-Za-z_$][\w$]*)\s*=\s*function\s*\()",
+                source,
+            ):
+                name = next((part for part in match if part), "")
+                if re.search(r"ajax|request|post|get|send|load|page", name, re.I):
+                    helper_hints.add(name)
+
+        lines.extend(["", "Candidate endpoint paths (static text matches):"])
+        lines.extend(f"- {path}" for path in sorted(candidates)[:100])
         if not candidates:
-            lines.append("- No obvious endpoint paths found in inspected script text.")
-        lines.append("")
-        lines.append("Safety: GET requests only; no authentication, form submission, or settings changes.")
+            lines.append("- No endpoint filenames found in inspected static text.")
+
+        lines.extend(["", "Request-helper function names:"])
+        lines.extend(f"- {name}" for name in sorted(helper_hints)[:40])
+        if not helper_hints:
+            lines.append("- No obvious named request helpers found.")
+
+        lines.extend([
+            "",
+            "Note: dynamic string construction and server-generated routes may not appear "
+            "as static text. This scan does not execute JavaScript.",
+            "Safety: same-origin GET requests only; no authentication, form submission, "
+            "or settings changes.",
+        ])
         return lines
