@@ -22,11 +22,13 @@ def _load_dotenv(path: Path = Path(".env")) -> None:
 class Settings:
     """Local settings loaded from environment variables or a simple .env file."""
 
-    router_base_url: str = "http://192.168.1.1"
+    router_base_url: str = "https://192.168.1.1"
     router_username: str = ""
     router_password: str = ""
     request_timeout_seconds: float = 8.0
-    verify_tls: bool = True
+    # The router commonly uses a self-signed certificate on the local network.
+    # Set VERIFY_TLS=true when using a certificate trusted by this device.
+    verify_tls: bool = False
 
     def __post_init__(self) -> None:
         _load_dotenv()
