@@ -15,6 +15,61 @@ class ProbeResult:
     note: str
 
 
+def _extract_function(source: str, name: str, limit: int = 5000) -> str | None:
+    """Extract a named JavaScript function with basic string/comment-aware brace matching."""
+    patterns = (
+        rf"function\s+{re.escape(name)}\s*\(",
+        rf"(?:var|let|const)?\s*{re.escape(name)}\s*=\s*function\s*\(",
+        rf"{re.escape(name)}\s*:\s*function\s*\(",
+    )
+    match = next((m for pattern in patterns if (m := re.search(pattern, source)), None)
+    if not match:
+        return None
+    opening = source.find("{", match.end())
+    if opening < 0:
+        return None
+
+    depth = 0
+    quote = None
+    escaped = False
+    line_comment = False
+    block_comment = False
+    i = opening
+    while i < len(source):
+        char = source[i]
+        nxt = source[i + 1] if i + 1 < len(source) else ""
+        if line_comment:
+            if char == "\n":
+                line_comment = False
+        elif block_comment:
+            if char == "*" and nxt == "/":
+                block_comment = False
+                i += 1
+        elif quote:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == quote:
+                quote = None
+        elif char in ("'", '"', "`"):
+            quote = char
+        elif char == "/" and nxt == "/":
+            line_comment = True
+            i += 1
+        elif char == "/" and nxt == "*":
+            block_comment = True
+            i += 1
+        elif char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return source[match.start():min(i + 1, match.start() + limit)]
+        i += 1
+    return source[match.start():match.start() + limit] if depth > 0 else None
+
+
 class RouterClient:
     """Read-only HTTP client for the router web interface."""
 
@@ -59,7 +114,7 @@ class RouterClient:
             return ProbeResult(False, None, None, False, None, f"Router request failed: {type(exc).__name__}")
 
     async def reconnaissance(self) -> list[str]:
-        """Inspect root HTML and same-origin scripts for endpoint hints using GET only."""
+        """Inspect root HTML and same-origin scripts for request-flow clues using GET only."""
         response = await self._client.get(self.base_url)
         response.raise_for_status()
         html = response.text[:500_000]
@@ -74,16 +129,15 @@ class RouterClient:
             html,
             re.IGNORECASE | re.DOTALL,
         )
-
+        sources: list[tuple[str, str]] = [
+            (f"inline script {index + 1}", source)
+            for index, source in enumerate(inline_scripts)
+        ]
         lines = [
             f"HTTP status: {response.status_code}",
             f"HTML characters inspected: {len(html)}",
             f"External script references: {len(script_refs)}",
             f"Inline script blocks: {len(inline_scripts)}",
-        ]
-        sources: list[tuple[str, str]] = [
-            (f"inline script {index + 1}", source)
-            for index, source in enumerate(inline_scripts)
         ]
 
         for script_ref in script_refs[:16]:
@@ -108,42 +162,43 @@ class RouterClient:
                 lines.append(f"Script fetch failed: {urlparse(script_url).path}")
 
         candidates: set[str] = set()
-        helper_hints: set[str] = set()
-        endpoint_pattern = re.compile(
-            r"""[A-Za-z0-9_./-]{1,160}\.(?:gch|asp|cgi|php|json|xml)(?:\?[A-Za-z0-9_=&%-]{1,100})?""",
-            re.IGNORECASE,
-        )
-        for source_name, source in sources:
-            for match in endpoint_pattern.findall(source):
-                path = match.split("?", 1)[0]
-                if path.lower().endswith((".gch", ".asp", ".cgi", ".php", ".json", ".xml")):
-                    candidates.add(path)
-
-            # Capture names of request helpers, not their arguments or runtime values.
+        for _, source in sources:
             for match in re.findall(
-                r"(?:function\s+([A-Za-z_$][\w$]*)\s*\(|"
-                r"([A-Za-z_$][\w$]*)\s*=\s*function\s*\()",
+                r"""[A-Za-z0-9_./-]{1,160}\.(?:gch|asp|cgi|php|json|xml)(?:\?[A-Za-z0-9_=&%-]{1,100})?""",
                 source,
+                re.IGNORECASE,
             ):
-                name = next((part for part in match if part), "")
-                if re.search(r"ajax|request|post|get|send|load|page", name, re.I):
-                    helper_hints.add(name)
+                candidates.add(match.split("?", 1)[0])
 
         lines.extend(["", "Candidate endpoint paths (static text matches):"])
         lines.extend(f"- {path}" for path in sorted(candidates)[:100])
         if not candidates:
             lines.append("- No endpoint filenames found in inspected static text.")
 
-        lines.extend(["", "Request-helper function names:"])
-        lines.extend(f"- {name}" for name in sorted(helper_hints)[:40])
-        if not helper_hints:
-            lines.append("- No obvious named request helpers found.")
+        targets = ("AjaxPageGet", "InitialPostData", "dataPost",
+                   "AjaxQuery_ClassMenuClick", "getLeftMostPageJSON")
+        lines.extend(["", "=== REQUEST-FLOW IMPLEMENTATIONS ==="])
+        found = 0
+        for target in targets:
+            snippets = [
+                (source_name, snippet)
+                for source_name, source in sources
+                if (snippet := _extract_function(source, target)) is not None
+            ]
+            if not snippets:
+                lines.append(f"\n[{target}] Not found as a named function.")
+                continue
+            for source_name, snippet in snippets[:2]:
+                found += 1
+                lines.append(f"\n[{target}] Source: {source_name}")
+                lines.append(snippet)
+
+        if not found:
+            lines.append("No target function bodies could be extracted from static scripts.")
 
         lines.extend([
             "",
-            "Note: dynamic string construction and server-generated routes may not appear "
-            "as static text. This scan does not execute JavaScript.",
             "Safety: same-origin GET requests only; no authentication, form submission, "
-            "or settings changes.",
+            "or settings changes. Function snippets are static source, not executed code.",
         ])
         return lines
