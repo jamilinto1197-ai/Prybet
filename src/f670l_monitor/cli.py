@@ -1,42 +1,69 @@
+import argparse
 import asyncio
-
-import typer
-from rich.console import Console
-from rich.table import Table
 
 from f670l_monitor.config import Settings
 from f670l_monitor.router import RouterClient
 
-app = typer.Typer(help="Read-only PLDT ZTE ZXHN F670L monitoring tools.")
-console = Console()
 
-
-@app.command()
-def probe() -> None:
-    """Check whether the router web interface responds to a read-only GET."""
+def _client() -> RouterClient:
     settings = Settings()
-    client = RouterClient(settings.router_base_url, settings.request_timeout_seconds, settings.verify_tls)
+    return RouterClient(
+        settings.router_base_url,
+        settings.request_timeout_seconds,
+        settings.verify_tls,
+    )
 
-    async def run_probe():
-        try:
-            return await client.probe()
-        finally:
-            await client.close()
 
-    result = asyncio.run(run_probe())
-    table = Table(title="F670L router probe")
-    table.add_column("Property")
-    table.add_column("Result")
-    table.add_row("Reachable", str(result.reachable))
-    table.add_row("HTTP status", str(result.status_code or "—"))
-    table.add_row("Page title", result.title or "—")
-    table.add_row("Login form marker", str(result.login_form_detected))
-    table.add_row("Final path", result.final_path or "—")
-    console.print(table)
-    console.print(result.note)
-    if not result.reachable:
-        raise typer.Exit(code=1)
+async def _run_probe() -> int:
+    client = _client()
+    try:
+        result = await client.probe()
+    finally:
+        await client.close()
+
+    print("F670L router probe")
+    print(f"Reachable:          {result.reachable}")
+    print(f"HTTP status:        {result.status_code or '—'}")
+    print(f"Page title:         {result.title or '—'}")
+    print(f"Login form marker:  {result.login_form_detected}")
+    print(f"Final path:         {result.final_path or '—'}")
+    print(result.note)
+    return 0 if result.reachable else 1
+
+
+async def _run_recon() -> int:
+    client = _client()
+    try:
+        lines = await client.reconnaissance()
+    except Exception as exc:
+        print(f"Reconnaissance failed: {type(exc).__name__}: {exc}")
+        return 1
+    finally:
+        await client.close()
+
+    print("F670L read-only reconnaissance")
+    print("\n".join(lines))
+    return 0
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        prog="f670l-monitor",
+        description="Read-only PLDT ZTE ZXHN F670L monitoring tools.",
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    subparsers.add_parser("probe", help="Check router web UI using a read-only GET.")
+    subparsers.add_parser(
+        "recon",
+        help="Inspect router HTML and same-origin JavaScript for candidate paths (GET only).",
+    )
+    args = parser.parse_args()
+
+    if args.command == "probe":
+        raise SystemExit(asyncio.run(_run_probe()))
+    if args.command == "recon":
+        raise SystemExit(asyncio.run(_run_recon()))
 
 
 if __name__ == "__main__":
-    app()
+    main()
