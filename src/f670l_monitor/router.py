@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+import re
 from urllib.parse import urljoin, urlparse
 
 import httpx
@@ -15,7 +16,7 @@ class ProbeResult:
 
 
 class RouterClient:
-    """Minimal read-only HTTP client. No configuration or state-changing requests."""
+    """Read-only HTTP client for the router web interface."""
 
     def __init__(self, base_url: str, timeout_seconds: float = 8.0, verify_tls: bool = True):
         parsed = urlparse(base_url)
@@ -35,7 +36,7 @@ class RouterClient:
     async def probe(self) -> ProbeResult:
         """Fetch only the router root page and report basic reachability."""
         try:
-            response = await self._client.get(urljoin(self.base_url, ""))
+            response = await self._client.get(self.base_url)
             body = response.text[:200_000]
             lower = body.lower()
             title = None
@@ -56,3 +57,64 @@ class RouterClient:
             )
         except httpx.HTTPError as exc:
             return ProbeResult(False, None, None, False, None, f"Router request failed: {type(exc).__name__}")
+
+    async def reconnaissance(self) -> list[str]:
+        """Inspect the root HTML and same-origin JavaScript references using GET only."""
+        response = await self._client.get(self.base_url)
+        response.raise_for_status()
+        html = response.text[:500_000]
+        origin = urlparse(self.base_url).netloc
+
+        scripts = re.findall(
+            r'<script\b[^>]*\bsrc\s*=\s*["\']([^"\']+)["\']',
+            html,
+            re.IGNORECASE,
+        )
+        lines = [
+            f"HTTP status: {response.status_code}",
+            f"HTML characters inspected: {len(html)}",
+            f"Script references found: {len(scripts)}",
+            "",
+            "JavaScript files (same-origin only):",
+        ]
+
+        candidates: set[str] = set()
+        inspected = 0
+        for script_ref in scripts[:12]:
+            script_url = urljoin(str(response.url), script_ref)
+            if urlparse(script_url).netloc != origin:
+                continue
+            try:
+                script_response = await self._client.get(script_url)
+                if script_response.is_success:
+                    source = script_response.text[:500_000]
+                    inspected += 1
+                    lines.append(f"- {urlparse(script_url).path} ({len(source)} characters)")
+                    # Collect path-like references, not parameter values, cookies, or tokens.
+                    for match in re.findall(
+                        r"""["']((?:/|\\./)[A-Za-z0-9_./?=&%-]{1,180})["']""",
+                        source,
+                    ):
+                        value = match.split("?", 1)[0]
+                        if re.search(r"\.(?:gch|asp|cgi|json|xml)$", value, re.I):
+                            candidates.add(value)
+                    for match in re.findall(
+                        r"""(?:url|action|\.get|\.post)\s*[:=(]\s*["']([^"']{1,180})["']""",
+                        source,
+                        re.I,
+                    ):
+                        value = match.split("?", 1)[0]
+                        if value.startswith("/") and re.search(
+                            r"\.(?:gch|asp|cgi|json|xml)$", value, re.I
+                        ):
+                            candidates.add(value)
+            except httpx.HTTPError:
+                lines.append(f"- {urlparse(script_url).path} (fetch failed)")
+
+        lines.extend(["", f"Same-origin scripts inspected: {inspected}", "", "Candidate data/API paths:"])
+        lines.extend(f"- {path}" for path in sorted(candidates)[:80])
+        if not candidates:
+            lines.append("- No obvious endpoint paths found in inspected script text.")
+        lines.append("")
+        lines.append("Safety: GET requests only; no authentication, form submission, or settings changes.")
+        return lines
